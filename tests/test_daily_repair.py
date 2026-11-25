@@ -12,7 +12,7 @@ from coverage import CoverageIndex, local_publication_date
 from editorial_safety import check_reader_text, event_conflict
 from ai_rewriter import InsufficientSource, ModelOutputError, rewrite_article
 from main import run_feed_processing
-from wordpress_api import WordPressAPI
+from wordpress_api import WordPressAPI, MediaReviewRequired
 import test_workflow as fixtures
 
 STATUSES = ['draft', 'future', 'pending', 'private', 'publish', 'trash']
@@ -182,6 +182,21 @@ class RepairBoundaryTests(TestCase):
         f=self.f;f.wp.find_source_publication.side_effect=TimeoutError()
         stats=f.run_flow()
         self.assertEqual(stats['errors'],1);f.wp.upsert.assert_not_called();f.wp.upload_media.assert_not_called()
+
+    def test_authenticated_preview_retains_media_hold_without_writing(self):
+        f = self.f
+        f.wp.preview_media.side_effect = MediaReviewRequired('Existing attachment bytes differ from the reviewed source', 91)
+        with patch('main.fetch_feeds_with_raw', return_value=[(f.entry, {})]), \
+             patch('main.get_source_image', return_value=fixtures.NewsImage('test.jpg', 'Credit', 'https://example.org/photo.jpg')), \
+             patch('main.rewrite_article', return_value=f.article):
+            stats = run_feed_processing(f.cfg, dry_run=True, client=Mock(), wp=f.wp)
+        self.assertEqual((stats['held'], stats['errors'], stats['previews']), (1, 0, 0))
+        from main import source_key
+        record = json.loads((Path(f.cfg.review_dir) / (source_key(f.entry) + '.json')).read_bytes())
+        self.assertEqual(record['media_reconciliation'], {'existing_media_id': 91, 'writes': 0, 'eligible': False})
+        self.assertIn('bytes differ', record['reasons'][0])
+        for method in (f.wp.upload_media, f.wp.taxonomy, f.wp.upsert):
+            method.assert_not_called()
 
     def test_edited_headline_finds_repeat_meeting_hidden_by_social_caption(self):
         original_title = "Join us for an upcoming informational meeting to learn how you can earn your degree"

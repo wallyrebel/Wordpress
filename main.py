@@ -19,7 +19,7 @@ from config import load_config
 from database import Store
 from feed_parser import fetch_feeds_with_raw, enrich_entry
 from image_handler import get_source_image, IMAGE_POLICY_VERSION
-from wordpress_api import WordPressAPI, safe_http_details
+from wordpress_api import MediaReviewRequired, WordPressAPI, safe_http_details
 from roundups import rewrite_roundup, candidate_group, MIN_ROUNDUP_SOURCE_WORDS
 from editorial_safety import restricted_source, event_conflict, official_crime_source, crime_note
 
@@ -394,7 +394,17 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                           "content_hash": digest, "source_text": clean_text(entry.content),
                           "article": asdict(article), 'image': asdict(image) if image else None}
                 if dry_run and wp and image:
-                    record['media_reconciliation'] = wp.preview_media(image)
+                    stage = "read-only featured image reconciliation"
+                    try:
+                        record['media_reconciliation'] = wp.preview_media(image)
+                    except MediaReviewRequired as exc:
+                        reason = f"{exc}. Attachment {exc.media_id} requires editorial review."
+                        record.update(status="held", reasons=[reason], media_reconciliation={
+                            "existing_media_id": exc.media_id, "writes": 0, "eligible": False})
+                        write_json(Path(config.review_dir) / (key + ".json"), record)
+                        stats["held"] += 1
+                        observe(entry, "held", reason)
+                        continue
                 write_json(Path(config.review_dir) / (key + ".json"), record)
                 if dry_run:
                     if wp:

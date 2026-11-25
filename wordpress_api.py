@@ -10,6 +10,12 @@ from requests.auth import HTTPBasicAuth
 from datetime import datetime, timedelta, timezone
 from coverage import CoverageIndex, event_terms, linked_sources, source_identity, text_field
 
+class MediaReviewRequired(ValueError):
+    """An existing attachment cannot be reused; the preview made no writes."""
+    def __init__(self, message, media_id):
+        super().__init__(message)
+        self.media_id = media_id
+
 def safe_http_details(exc):
     """Diagnostic codes only: never response text, URLs, headers or credentials."""
     if not isinstance(exc, requests.HTTPError) or exc.response is None:
@@ -250,10 +256,10 @@ class WordPressAPI:
         media = self.media_identity(slug)
         if media:
             if media.get('status') not in ('inherit', 'publish'):
-                raise ValueError('Preview media identity exists in a nonpublic status')
+                raise MediaReviewRequired('Existing attachment is nonpublic', media['id'])
             served, _, _ = fetch_bytes(media['source_url'], max_bytes=10_000_000)
             if hashlib.sha256(served).hexdigest() != digest:
-                raise ValueError('Preview media identity bytes differ')
+                raise MediaReviewRequired('Existing attachment bytes differ from the reviewed source', media['id'])
         return {'sha256': digest, 'slug': slug, 'existing_media_id': media['id'] if media else None,
                 'all_supported_statuses_checked': self.media_statuses(), 'writes': 0}
 
