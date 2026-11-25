@@ -162,6 +162,22 @@ class RepairBoundaryTests(TestCase):
         self.assertIn(77,event_conflict(f.wp,f.entry,client,'gpt-6-luna')['post_ids'])
         client.responses.parse.assert_not_called()
 
+    def test_event_comparison_only_accepts_supplied_ids_and_holds_conflicts(self):
+        previous = post(735)
+        for model_id, same, uncertain, expected in [
+                (734, True, False, [735]), (0, True, False, [735]),
+                (735, False, False, [735]), (0, False, True, [735]),
+                (735, True, False, [735]), (0, False, False, None)]:
+            with self.subTest(model_id=model_id, same=same, uncertain=uncertain):
+                wp = Mock()
+                wp.event_candidates.return_value = [previous]
+                decision = SimpleNamespace(matched_post_id=model_id, same_event=same, uncertain=uncertain)
+                with patch('ai_rewriter._call', return_value=decision) as compare:
+                    match = event_conflict(wp, self.f.entry, Mock(), 'editor')
+                schema = compare.call_args.args[3].model_json_schema()
+                self.assertEqual(schema['properties']['matched_post_id']['enum'], [0, 735])
+                self.assertEqual(match and match['post_ids'], expected)
+
     def test_source_lookup_error_prevents_all_writes(self):
         f=self.f;f.wp.find_source_publication.side_effect=TimeoutError()
         stats=f.run_flow()

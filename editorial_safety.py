@@ -77,10 +77,7 @@ def event_conflict(wp, entry, client, model, headline=None):
 
 def compare_event_candidates(wp, entry, client, model, candidates):
     from ai_rewriter import StrictModel, _call, clean_text
-    class Decision(StrictModel):
-        matched_post_id: int
-        uncertain: bool
-        same_event: bool
+    from pydantic import Field
     # Do not transmit unpublished/private article bodies to a model.
     if any(p['status'] != 'publish' for p in candidates):
         return {'reason': 'Possible event already exists in an unpublished status; editorial reconciliation required',
@@ -95,6 +92,12 @@ def compare_event_candidates(wp, entry, client, model, candidates):
     cache_key = hashlib.sha256(json.dumps(comparison, sort_keys=True).encode()).hexdigest()
     if cache_key in cache:
         return cache[cache_key]
+    valid = {p['id'] for p in candidates}
+    permitted = sorted(valid | {0})
+    class Decision(StrictModel):
+        matched_post_id: int = Field(json_schema_extra={'enum': permitted})
+        uncertain: bool
+        same_event: bool
     usage = getattr(wp, 'event_check_usage', None)
     if not isinstance(usage, list):
         usage = wp.event_check_usage = []
@@ -105,12 +108,13 @@ def compare_event_candidates(wp, entry, client, model, candidates):
         'duplicate. Set uncertain=true if the distinction cannot be established. Return matched_post_id '
         'from the supplied records, or zero when clearly distinct. Never infer missing event details.',
         comparison, 1800, usage)
-    valid = {p['id'] for p in candidates}
-    if result.matched_post_id not in valid | {0} or (result.same_event and not result.matched_post_id):
-        raise ValueError('Invalid event reconciliation identity')
-    if result.same_event or result.uncertain:
+    if (result.matched_post_id not in permitted or (result.same_event and not result.matched_post_id)
+            or (result.matched_post_id and not (result.same_event or result.uncertain))):
+        cache[cache_key] = {'reason': 'Event comparison returned inconsistent evidence; editorial review required',
+                            'post_ids': sorted(valid)}
+    elif result.same_event or result.uncertain:
         cache[cache_key] = {'reason': 'Existing or uncertain event coverage; preserve existing post for editorial review',
                            'post_ids': [result.matched_post_id] if result.matched_post_id else sorted(valid)}
-        return cache[cache_key]
-    cache[cache_key] = None
-    return None
+    else:
+        cache[cache_key] = None
+    return cache[cache_key]
