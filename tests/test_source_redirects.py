@@ -2,6 +2,7 @@
 import json
 import warnings
 import unittest
+from requests import HTTPError, Response
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -67,6 +68,31 @@ class SourceRedirectTests(unittest.TestCase):
         record = json.loads((Path(self.cfg.review_dir)/(source_key(self.entry)+'.json')).read_text())
         self.assertEqual(record['stage'], 'source article enrichment')
         self.assertNotIn('private diagnostic', json.dumps(record))
+
+    def test_unavailable_original_is_rechecked_without_a_wordpress_write(self):
+        response = Response()
+        response.status_code = 403
+        with patch('main.fetch_feeds_with_raw', return_value=[(self.entry, {})]), \
+             patch('main.enrich_entry', side_effect=HTTPError(response=response)) as fetch:
+            first = run_feed_processing(self.cfg, client=Mock(), wp=self.wp)
+            self.assertEqual((first['errors'], first['held']), (0, 1))
+            second = run_feed_processing(self.cfg, client=Mock(), wp=self.wp)
+            self.assertEqual(second['cached_holds'], 1)
+            self.assertEqual(fetch.call_count, 1)
+            store = Store(self.cfg.database_path)
+            try:
+                key = source_key(self.entry)
+                held = store.get(key)
+                self.assertEqual(held['http_status'], 403)
+                held['retry_after'] = 0
+                store.save(key, held['feed_hash'], held)
+            finally:
+                store.close()
+            response.status_code = 503
+            third = run_feed_processing(self.cfg, client=Mock(), wp=self.wp)
+            self.assertEqual(third['errors'], 1)
+            self.assertEqual(fetch.call_count, 2)
+            self.wp.upsert.assert_not_called()
 
     def test_url_only_text_does_not_emit_html_parser_warning(self):
         with warnings.catch_warnings(record=True) as caught:

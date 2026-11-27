@@ -12,6 +12,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from openai import OpenAI
+from requests import HTTPError
 from ai_rewriter import (rewrite_article, fingerprint, clean_text, check_source_length, editorial_format, word_count,
                          service_notice, MIN_SOURCE_WORDS,
                          validate_publication_article, InsufficientSource, ModelOutputError, PROMPT_VERSION)
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 MAX_ITEM_MODEL_ATTEMPTS = 2
 MAX_IMAGE_ATTEMPTS = 3
 IMAGE_RETRY_SECONDS = 1800
+SOURCE_RECHECK_SECONDS = 3 * 3600
 MIN_FEED_COVERAGE_PERCENT = 90
 # A refusal WordPress states outright (bad request, conflict, unsupported file).
 DEFINITE_REJECTIONS = (400, 409, 413, 415, 422)
@@ -252,9 +254,10 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                     retry_image = (cached.get("status") == "image_retry_pending"
                                    and image_attempts < MAX_IMAGE_ATTEMPTS
                                    and time.time() >= cached.get("retry_after", 0))
-                    if not retry_model and not retry_image:
+                    retry_source = cached.get("status") == "source_retry_pending" and time.time() >= cached.get("retry_after", 0)
+                    if not retry_model and not retry_image and not retry_source:
                         stats["duplicates"] += 1
-                        if cached.get("status") in ("held", "source_update", "image_retry_pending", "retry_pending"):
+                        if cached.get("status") in ("held", "source_update", "image_retry_pending", "retry_pending", "source_retry_pending"):
                             stats["cached_holds"] = stats.get("cached_holds", 0) + 1
                             observe(entry, cached["status"], correction_feedback or "Previously held; source or configuration must change", True)
                         else:
@@ -291,7 +294,23 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                     observe(entry, "deferred", "Run time budget reached; retry next run")
                     continue
                 stage = "source article enrichment"
-                entry = enrich_entry(entry, policy, raw)
+                try:
+                    entry = enrich_entry(entry, policy, raw)
+                except HTTPError as exc:
+                    if exc.response is None or exc.response.status_code not in (403, 404, 410):
+                        raise
+                    code = exc.response.status_code
+                    reason = f"Original article unavailable (HTTP {code}); recheck in three hours"
+                    hold = {"status": "source_retry_pending", "source_url": entry.link,
+                            "stage": stage, "http_status": code, "reason": reason,
+                            "feed_hash": original_hash, "retry_after": time.time() + SOURCE_RECHECK_SECONDS,
+                            "receipt": None, "media_id": 0, "reconcile_before_retry": False}
+                    write_json(Path(config.review_dir) / (key + ".json"), hold)
+                    if store:
+                        store.save(key, original_hash, hold)
+                    stats["held"] += 1
+                    observe(entry, "source_retry_pending", reason)
+                    continue
                 # Arrest and crime reports publish only when the agency itself is the source.
                 crime_ok = official_crime_source(policy.publisher)
                 if restricted_source(entry.title + ' ' + entry.content, crime_ok):
