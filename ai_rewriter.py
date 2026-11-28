@@ -573,6 +573,13 @@ def rewrite_article(title, content, link, openai_client, *,
         draft_prompt += "\nA previous attempt failed validation. Address the supplied previous_validation_error using ONLY the original evidence. Omit unsupported details; never invent facts to satisfy a check. All original rules still apply."
         if correction_feedback.startswith("Direct quotation differs"):
             draft_prompt += "\nThe previous quote was not exact. Summarize that passage without quotation marks instead of attempting to repair its wording."
+        if correction_feedback.startswith("Numeric tokens absent from source:"):
+            draft_prompt += (
+                "\nFor each flagged numeral, use the exact expression from source_text or omit the "
+                "detail. Apply this to the title, excerpt and every paragraph. Keep sports terms "
+                "such as 'triples' as words when supplied that way. Do not convert them to digits, "
+                "infer a calendar date, or add a ranking or count from memory."
+            )
     draft = _call(openai_client, drafting_model, "none", Draft, draft_prompt,
         {"evidence": extraction.model_dump(), "source_text": source,
          "source_url": link, "publisher": publisher, "source_date": source_date,
