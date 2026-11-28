@@ -13,9 +13,14 @@ on:
         description: Optional exact article URL from a current configured feed for a scoped editorial recovery
         type: string
         default: ''
+      reviewed_run:
+        description: Optional successful authenticated preview run to publish for the exact source URL
+        type: string
+        default: ''
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ms-news-publishing
@@ -48,6 +53,23 @@ jobs:
           key: processed-db-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             processed-db-
+      - name: Retrieve the exact reviewed edition
+        if: inputs.reviewed_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW_RUN: ${{ inputs.reviewed_run }}
+          ONLY_SOURCE_URL: ${{ inputs.only_source_url }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        shell: bash
+        run: |
+          [[ "$PREVIEW_RUN" =~ ^[1-9][0-9]*$ && -n "$ONLY_SOURCE_URL" && "$DRY_RUN" == "false" && "$GITHUB_REF" == refs/heads/main ]]
+          attempt=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PREVIEW_RUN" |
+            jq -er --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+              select(.head_repository.full_name == $repo and .head_branch == "main" and .head_sha == $sha
+                and .path == ".github/workflows/rss-automation.yml" and .event == "workflow_dispatch"
+                and .conclusion == "success" and (now - (.created_at | fromdateiso8601)) < 21600) | .run_attempt')
+          gh run download "$PREVIEW_RUN" --repo "$GITHUB_REPOSITORY" --name "news-review-$PREVIEW_RUN-$attempt" --dir "$RUNNER_TEMP/reviewed-release"
+          jq -e --arg source "$ONLY_SOURCE_URL" '.publication_mode == "authenticated-preview" and .scoped_source_url == $source and .errors == 0 and .previews == 1' "$RUNNER_TEMP/reviewed-release/review/run-summary.json" >/dev/null
       - name: Process feeds
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -65,10 +87,12 @@ jobs:
           MAX_RUN_SECONDS: ${{ vars.MAX_RUN_SECONDS || '1200' }}
           DRY_RUN: ${{ inputs.dry_run || false }}
           ONLY_SOURCE_URL: ${{ inputs.only_source_url }}
+          REVIEWED_RUN: ${{ inputs.reviewed_run }}
         shell: bash
         run: |
           args=()
           if [[ -n "$ONLY_SOURCE_URL" ]]; then args+=(--only-source-url "$ONLY_SOURCE_URL"); fi
+          if [[ -n "$REVIEWED_RUN" ]]; then args+=(--reviewed-directory "$RUNNER_TEMP/reviewed-release"); fi
           if [[ "$DRY_RUN" == "true" || "$PUBLISHER_LIVE" != "true" ]]; then
             python main.py --authenticated-preview "${args[@]}"
           else

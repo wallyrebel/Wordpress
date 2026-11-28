@@ -15,7 +15,7 @@ from openai import OpenAI
 from requests import HTTPError
 from ai_rewriter import (rewrite_article, fingerprint, clean_text, check_source_length, editorial_format, word_count,
                          service_notice, MIN_SOURCE_WORDS,
-                         validate_publication_article, InsufficientSource, ModelOutputError, PROMPT_VERSION)
+                         validate_publication_article, InsufficientSource, ModelOutputError, PROMPT_VERSION, RewrittenArticle)
 from config import load_config
 from database import Store
 from feed_parser import fetch_feeds_with_raw, enrich_entry, check_reported_score
@@ -142,14 +142,44 @@ def processing_priority(item, config):
     return (tier, entry.published or entry.updated or datetime.max.replace(tzinfo=timezone.utc))
 
 
+class PreviewMismatch(ValueError):
+    pass
+
+
+def reviewed_article(directory, key, entry, digest, original_hash, image):
+    path = Path(directory) / "review" / (key + ".json")
+    if not path.is_file():
+        raise PreviewMismatch("No reviewed article for this source URL")
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if (record.get("status") != "preview" or record.get("source_url") != entry.link
+            or record.get("feed_url") != entry.feed_url or record.get("content_hash") != digest
+            or record.get("feed_hash") != original_hash or record.get("source_text") != clean_text(entry.content)):
+        raise PreviewMismatch("Source, policy or reviewed version changed")
+    if image:
+        current = hashlib.sha256(Path(image.path).read_bytes()).hexdigest()
+        if (record.get("media_reconciliation") or {}).get("sha256") != current:
+            raise PreviewMismatch("Source image changed since the authenticated preview")
+    elif record.get("image"):
+        raise PreviewMismatch("Reviewed featured image is no longer available")
+    article = RewrittenArticle(**record["article"])
+    if article.requires_review or article.review_reasons:
+        raise PreviewMismatch("The preview still requires editorial review")
+    validate_publication_article(article)
+    return article
+
+
 def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None, authenticated_preview=False,
-                        only_source_url=None):
+                        only_source_url=None, reviewed_directory=None):
+    if reviewed_directory and (not only_source_url or dry_run):
+        raise ValueError("Releasing a preview requires live mode and one exact source URL")
     started = time.monotonic()
     stats = {"created": 0, "previews": 0, "held": 0, "skipped": 0, "errors": 0,
              "duplicates": 0, "source_updates": 0, "model_attempts": 0,
              "reasons": {}, "model_attempt_budget": limit or config.max_posts_per_run,
              "max_run_seconds": config.max_run_seconds, "feeds_configured": len(config.rss_feeds)}
     stats['publication_mode'] = 'authenticated-preview' if authenticated_preview else 'offline-preview' if dry_run else 'live'
+    if only_source_url:
+        stats['scoped_source_url'] = only_source_url
     stats['daily_goal'] = config.daily_article_goal
     stats['max_new_posts_per_run'] = config.max_new_posts_per_run
     stats['live_publication_slots_reserved'] = 0
@@ -255,7 +285,10 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                                    and image_attempts < MAX_IMAGE_ATTEMPTS
                                    and time.time() >= cached.get("retry_after", 0))
                     retry_source = cached.get("status") == "source_retry_pending" and time.time() >= cached.get("retry_after", 0)
-                    if not retry_model and not retry_image and not retry_source:
+                    reviewed_retry = (reviewed_directory and not cached.get("interrupted_write")
+                                      and cached.get("status") in ("held", "retry_pending")
+                                      and correction_feedback.startswith(("Factual verification failed:", "Numeric tokens absent from source:")))
+                    if not any((retry_model, retry_image, retry_source, reviewed_retry)):
                         stats["duplicates"] += 1
                         if cached.get("status") in ("held", "source_update", "image_retry_pending", "retry_pending", "source_retry_pending"):
                             stats["cached_holds"] = stats.get("cached_holds", 0) + 1
@@ -374,7 +407,8 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                     raise InsufficientSource("No eligible featured image (minimum 600px wide and 400px high)")
                 # Limit paid model attempts, not deduplication, source updates or
                 # missing-image checks. All publication checks still apply.
-                while True:
+                article = reviewed_article(reviewed_directory, key, entry, digest, original_hash, image) if reviewed_directory else None
+                while article is None:
                     stage = "article generation and verification"
                     attempted += 1
                     item_attempts += 1
@@ -411,7 +445,7 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                     if conflict:
                         raise InsufficientSource(conflict['reason'] + '; post IDs ' + ','.join(map(str, conflict['post_ids'])))
                 record = {"status": "preview", "source_url": entry.link, "feed_url": entry.feed_url,
-                          "content_hash": digest, "source_text": clean_text(entry.content),
+                          "content_hash": digest, "feed_hash": original_hash, "source_text": clean_text(entry.content),
                           "article": asdict(article), 'image': asdict(image) if image else None}
                 if dry_run and wp and image:
                     stage = "read-only featured image reconciliation"
@@ -522,6 +556,11 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                         "feed_hash":original_hash, "reason":reason, "model_attempts":item_attempts,
                         "image_attempts":image_attempts, "retry_after":time.time() + IMAGE_RETRY_SECONDS})
                 observe(entry, "insufficient_source", reason)
+            except PreviewMismatch as exc:
+                stats["held"] += 1
+                reason = str(exc)
+                stats["reasons"][reason] = stats["reasons"].get(reason, 0) + 1
+                observe(entry, "preview_changed", reason)
             except ModelOutputError as exc:
                 stats["held"] += 1
                 reason = str(exc)
@@ -761,6 +800,7 @@ def main():
     parser.add_argument('--authenticated-preview', action='store_true', help='Read-only authenticated reconciliation plus model/image previews; no WP/DB writes')
     parser.add_argument("--max-items", type=int)
     parser.add_argument("--only-source-url", help="Process only this exact article URL from an eligible configured feed")
+    parser.add_argument("--reviewed-directory", help="Release an authenticated workflow preview for the exact current source")
     parser.add_argument("--schedule", action="store_true")
     parser.add_argument("--test-connection", action="store_true")
     args = parser.parse_args()
@@ -778,7 +818,7 @@ def main():
             return 0
         while True:
             stats = run_feed_processing(config, dry_run, args.max_items, authenticated_preview=args.authenticated_preview,
-                                        only_source_url=args.only_source_url)
+                                        only_source_url=args.only_source_url, reviewed_directory=args.reviewed_directory)
             if not args.schedule:
                 return run_exit_code(stats)
             time.sleep(config.poll_interval_minutes * 60)

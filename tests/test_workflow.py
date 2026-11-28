@@ -330,6 +330,30 @@ class PublishingTests(unittest.TestCase):
         self.assertIn('class="news-source"',payload["content"])
         self.assertEqual(stats["created"],1)
 
+    def test_scoped_release_uses_reviewed_copy_and_rechecks_current_image(self):
+        import hashlib
+        directory = Path(self.temp.name)
+        picture = directory / "graphic.jpg"
+        picture.write_bytes(b"reviewed graphic")
+        image = NewsImage(str(picture), "Library", "https://example.org/graphic.jpg")
+        self.wp.preview_media.return_value = {"sha256": hashlib.sha256(picture.read_bytes()).hexdigest()}
+        opts = dict(client=Mock(), wp=self.wp, only_source_url=self.entry.link)
+        with patch("main.fetch_feeds_with_raw", return_value=[(self.entry, {})]), \
+             patch("main.get_source_image", return_value=image), \
+             patch("main.rewrite_article", return_value=self.article) as writer:
+            preview = run_feed_processing(self.cfg, dry_run=True, authenticated_preview=True, **opts)
+            self.assertEqual(preview["previews"], 1)
+            writer.reset_mock()
+            picture.write_bytes(b"changed graphic")
+            changed = run_feed_processing(self.cfg, reviewed_directory=directory, **opts)
+            self.assertEqual(changed["held"], 1)
+            self.wp.upsert.assert_not_called()
+            picture.write_bytes(b"reviewed graphic")
+            result = run_feed_processing(self.cfg, reviewed_directory=directory, **opts)
+            self.assertEqual(result["created"], 1)
+            writer.assert_not_called()
+            self.assertEqual(self.wp.upsert.call_args.args[0]["title"], self.article.headline)
+
     def test_configured_feed_passes_primary_source_approval(self):
         with patch("main.fetch_feeds_with_raw", return_value=[(self.entry, {})]), \
              patch("main.get_source_image", return_value=NewsImage("test.jpg", "Credit", "https://example.org/i.jpg")), \
