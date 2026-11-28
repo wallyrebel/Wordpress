@@ -7,11 +7,25 @@ from datetime import datetime, timezone, timedelta
 from unittest.mock import Mock, patch
 from ai_rewriter import (InsufficientSource, ModelOutputError, Verification,
                          rewrite_article, validate_publication_article, word_count)
-from feed_parser import fetch_feeds_with_raw
+from feed_parser import fetch_feeds_with_raw, check_reported_score
 from main import run_feed_processing
 from wordpress_api import WordPressAPI
 import test_workflow
 from test_workflow import SOURCE, packet, draft, fake_client
+
+
+class ConfirmedScoreTest(unittest.TestCase):
+    def test_conflicting_recap_can_run_after_the_scores_are_corrected(self):
+        url = "https://hailstate.com/news/2026/11/27/mens-basketball-msu-falls-to-penn-state-in-battle-4-atlantis-finale"
+        entry = Mock(link=url, content="Penn State won 66-61.")
+        with self.assertRaises(InsufficientSource):
+            check_reported_score(entry)
+        entry.content = "Penn State won 68–63 after a 37–25 second half."
+        with self.assertRaises(InsufficientSource):
+            check_reported_score(entry)
+        entry.content = "Penn State won 68–63 after a 39–27 second half."
+        check_reported_score(entry)
+        check_reported_score(Mock(link=url+"-another-game", content="Penn State won 66-61."))
 
 
 class EditorialQualityTests(unittest.TestCase):

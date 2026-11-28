@@ -18,7 +18,7 @@ from ai_rewriter import (rewrite_article, fingerprint, clean_text, check_source_
                          validate_publication_article, InsufficientSource, ModelOutputError, PROMPT_VERSION)
 from config import load_config
 from database import Store
-from feed_parser import fetch_feeds_with_raw, enrich_entry
+from feed_parser import fetch_feeds_with_raw, enrich_entry, check_reported_score
 from image_handler import get_source_image, IMAGE_POLICY_VERSION
 from wordpress_api import MediaReviewRequired, WordPressAPI, safe_http_details
 from roundups import rewrite_roundup, candidate_group, MIN_ROUNDUP_SOURCE_WORDS
@@ -311,6 +311,7 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                     stats["held"] += 1
                     observe(entry, "source_retry_pending", reason)
                     continue
+                check_reported_score(entry)
                 # Arrest and crime reports publish only when the agency itself is the source.
                 crime_ok = official_crime_source(policy.publisher)
                 if restricted_source(entry.title + ' ' + entry.content, crime_ok):

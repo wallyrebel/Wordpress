@@ -1,6 +1,7 @@
 """Fetch metadata first; reject stale entries before permitted full-text reads."""
 import calendar
 import logging
+import re
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
@@ -12,6 +13,14 @@ from ai_rewriter import clean_text, InsufficientSource
 from safe_http import canonical_url, fetch_bytes
 
 logger = logging.getLogger(__name__)
+
+def check_reported_score(entry):
+    url = urlsplit(entry.link)
+    # Official box 27754 and Penn State's game book agree on 68–63, with a 39–27 second half.
+    if ((url.hostname or "").removeprefix("www.") == "hailstate.com"
+            and url.path.rstrip("/") == "/news/2026/11/27/mens-basketball-msu-falls-to-penn-state-in-battle-4-atlantis-finale"
+            and re.search(r"\b(?:66\s*[-–—]\s*61|37\s*[-–—]\s*25)\b", clean_text(entry.content))):
+        raise InsufficientSource("Source score conflicts with the official Penn State–Mississippi State box score 27754")
 
 @dataclass
 class FeedEntry:
