@@ -198,6 +198,25 @@ class RepairBoundaryTests(TestCase):
         for method in (f.wp.upload_media, f.wp.taxonomy, f.wp.upsert):
             method.assert_not_called()
 
+    def test_live_media_hold_preserves_the_next_sources_publication_slot(self):
+        f = self.f
+        f.cfg.max_new_posts_per_run = 1
+        f.cfg.max_entries_per_feed = 2
+        entries = [(replace(f.entry, link=f'https://example.org/{i}'), {}) for i in range(2)]
+        f.wp.preview_media.side_effect = [
+            MediaReviewRequired('Existing attachment bytes differ from the reviewed source', 91),
+            {'writes': 0, 'existing_media_id': None}]
+        with patch('main.fetch_feeds_with_raw', return_value=entries), \
+             patch('main.get_source_image', return_value=fixtures.NewsImage('test.jpg', 'Credit', 'https://example.org/a.jpg')), \
+             patch('main.rewrite_article', return_value=f.article):
+            stats = run_feed_processing(f.cfg, client=Mock(), wp=f.wp)
+        self.assertEqual((stats['held'], stats['errors'], stats['created']), (1, 0, 1))
+        self.assertNotIn('write_reconciliation_required', stats)
+        self.assertEqual(stats['live_publication_slots_reserved'], 1)
+        f.wp.taxonomy.assert_called_once()
+        f.wp.upload_media.assert_called_once()
+        f.wp.upsert.assert_called_once()
+
     def test_edited_headline_finds_repeat_meeting_hidden_by_social_caption(self):
         original_title = "Join us for an upcoming informational meeting to learn how you can earn your degree"
         edited_title = "Ole Miss-Tupelo to host Zoom meeting on education leadership degrees"

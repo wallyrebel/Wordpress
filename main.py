@@ -447,7 +447,7 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                 record = {"status": "preview", "source_url": entry.link, "feed_url": entry.feed_url,
                           "content_hash": digest, "feed_hash": original_hash, "source_text": clean_text(entry.content),
                           "article": asdict(article), 'image': asdict(image) if image else None}
-                if dry_run and wp and image:
+                if wp and image:
                     stage = "read-only featured image reconciliation"
                     try:
                         record['media_reconciliation'] = wp.preview_media(image)
@@ -456,6 +456,9 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                         record.update(status="held", reasons=[reason], media_reconciliation={
                             "existing_media_id": exc.media_id, "writes": 0, "eligible": False})
                         write_json(Path(config.review_dir) / (key + ".json"), record)
+                        if store:
+                            store.save(key, digest, {'status': 'held', 'feed_hash': original_hash,
+                                       'reason': reason, 'media_reconciliation': record['media_reconciliation']})
                         stats["held"] += 1
                         observe(entry, "held", reason)
                         continue
@@ -709,8 +712,11 @@ def run_roundup(config, candidates, stats, started, dry_run, client, wp, store, 
         image = next((found for _,raw,policy,_,_ in included
                       if (found := get_source_image(raw,policy,config.image_dir))),None)
         record['image'] = asdict(image) if image else None
-        if dry_run and wp and image:
-            record['media_reconciliation'] = wp.preview_media(image)
+        if wp and image:
+            try:
+                record['media_reconciliation'] = wp.preview_media(image)
+            except MediaReviewRequired as exc:
+                raise InsufficientSource(f'{exc}. Attachment {exc.media_id} requires editorial review.') from exc
         write_json(Path(config.review_dir)/(key+'.json'),record)
         if dry_run:
             if wp and wp.find_duplicate_headline(article.headline):
