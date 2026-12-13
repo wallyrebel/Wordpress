@@ -287,7 +287,8 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                     retry_source = cached.get("status") == "source_retry_pending" and time.time() >= cached.get("retry_after", 0)
                     reviewed_retry = (reviewed_directory and not cached.get("interrupted_write")
                                       and cached.get("status") in ("held", "retry_pending")
-                                      and correction_feedback.startswith(("Factual verification failed:", "Numeric tokens absent from source:")))
+                                      and correction_feedback.startswith(("Factual verification failed:", "Numeric tokens absent from source:",
+                                                                        "Existing or uncertain event coverage; preserve existing post for editorial review; post IDs ")))
                     if not any((retry_model, retry_image, retry_source, reviewed_retry)):
                         stats["duplicates"] += 1
                         if cached.get("status") in ("held", "source_update", "image_retry_pending", "retry_pending", "source_retry_pending"):

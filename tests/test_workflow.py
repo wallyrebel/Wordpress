@@ -332,6 +332,8 @@ class PublishingTests(unittest.TestCase):
 
     def test_scoped_release_uses_reviewed_copy_and_rechecks_current_image(self):
         import hashlib
+        from shutil import copytree
+        from main import source_key
         directory = Path(self.temp.name)
         picture = directory / "graphic.jpg"
         picture.write_bytes(b"reviewed graphic")
@@ -344,6 +346,22 @@ class PublishingTests(unittest.TestCase):
             preview = run_feed_processing(self.cfg, dry_run=True, authenticated_preview=True, **opts)
             self.assertEqual(preview["previews"], 1)
             writer.reset_mock()
+            # The live job downloads the preview artifact separately from its own reports.
+            directory = directory / "downloaded-preview"
+            copytree(self.cfg.review_dir, directory / "review")
+            key = source_key(self.entry)
+            preview_record = json.loads((Path(self.cfg.review_dir) / (key + ".json")).read_text(encoding="utf-8"))
+            store = Store(self.cfg.database_path)
+            try:
+                store.save(key, preview_record["content_hash"], {
+                    "status": "held", "feed_hash": preview_record["feed_hash"],
+                    "reason": "Existing or uncertain event coverage; preserve existing post for editorial review; post IDs 42",
+                })
+            finally:
+                store.close()
+            ordinary = run_feed_processing(self.cfg, **opts)
+            self.assertEqual(ordinary["cached_holds"], 1)
+            self.wp.upsert.assert_not_called()
             picture.write_bytes(b"changed graphic")
             changed = run_feed_processing(self.cfg, reviewed_directory=directory, **opts)
             self.assertEqual(changed["held"], 1)
