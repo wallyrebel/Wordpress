@@ -164,24 +164,33 @@ class RepairBoundaryTests(TestCase):
 
     def test_event_comparison_only_accepts_supplied_ids_and_holds_conflicts(self):
         previous = post(735)
-        for model_id, same, uncertain, expected in [
-                (734, True, False, [735]), (0, True, False, [735]),
-                (735, False, False, [735]), (0, False, True, [735]),
-                (735, True, False, [735]), (0, False, False, None)]:
-            with self.subTest(model_id=model_id, same=same, uncertain=uncertain):
+        for responses, expected in [
+                ([(734, 'distinct')], [735]), ([], [735]), ([(735, 'distinct')]*2, [735]),
+                ([(735, 'uncertain')], [735]), ([(735, 'already_reported')], [735]),
+                ([(735, 'distinct')], None)]:
+            with self.subTest(responses=responses):
                 wp = Mock()
                 wp.event_candidates.return_value = [previous]
-                decision = SimpleNamespace(matched_post_id=model_id, same_event=same, uncertain=uncertain)
+                decision = SimpleNamespace(articles=[
+                    SimpleNamespace(post_id=post_id, assessment=assessment) for post_id, assessment in responses])
                 with patch('ai_rewriter._call', return_value=decision) as compare:
                     match = event_conflict(wp, self.f.entry, Mock(), 'editor')
                 schema = compare.call_args.args[3].model_json_schema()
-                self.assertEqual(schema['properties']['matched_post_id']['enum'], [0, 735])
+                self.assertEqual(schema['$defs']['ArticleComparison']['properties']['post_id']['enum'], [735])
                 self.assertEqual(match and match['post_ids'], expected)
 
     def test_source_lookup_error_prevents_all_writes(self):
         f=self.f;f.wp.find_source_publication.side_effect=TimeoutError()
         stats=f.run_flow()
         self.assertEqual(stats['errors'],1);f.wp.upsert.assert_not_called();f.wp.upload_media.assert_not_called()
+
+    def test_distinct_game_preview_cannot_clear_a_second_posts_report_of_the_final(self):
+        wp = Mock()
+        wp.event_candidates.return_value = [post(35602), post(35603)]
+        preview = SimpleNamespace(post_id=35602, assessment="distinct")
+        final = SimpleNamespace(post_id=35603, assessment="already_reported")
+        with patch("ai_rewriter._call", return_value=SimpleNamespace(articles=[preview, final])):
+            self.assertEqual(event_conflict(wp, self.f.entry, Mock(), "editor")["post_ids"], [35603])
 
     def test_authenticated_preview_retains_media_hold_without_writing(self):
         f = self.f
@@ -228,7 +237,7 @@ class RepairBoundaryTests(TestCase):
         wp.event_candidates.side_effect = index.event_candidates
         wp._event_decisions = {}
         wp.event_check_usage = []
-        same_meeting = SimpleNamespace(matched_post_id=34086, same_event=True, uncertain=False)
+        same_meeting = SimpleNamespace(articles=[SimpleNamespace(post_id=34086, assessment='already_reported')])
         entry = SimpleNamespace(title=original_title, content="Nov. 18 at 6 p.m., online at Ole Miss-Tupelo.")
         with patch("ai_rewriter._call", return_value=same_meeting) as compare:
             match = event_conflict(wp, entry, Mock(), "editor", edited_title)

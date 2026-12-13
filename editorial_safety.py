@@ -78,6 +78,7 @@ def event_conflict(wp, entry, client, model, headline=None):
 def compare_event_candidates(wp, entry, client, model, candidates):
     from ai_rewriter import StrictModel, _call, clean_text
     from pydantic import Field
+    from typing import Literal
     # Do not transmit unpublished/private article bodies to a model.
     if any(p['status'] != 'publish' for p in candidates):
         return {'reason': 'Possible event already exists in an unpublished status; editorial reconciliation required',
@@ -93,11 +94,11 @@ def compare_event_candidates(wp, entry, client, model, candidates):
     if cache_key in cache:
         return cache[cache_key]
     valid = {p['id'] for p in candidates}
-    permitted = sorted(valid | {0})
+    class ArticleComparison(StrictModel):
+        post_id: int = Field(json_schema_extra={'enum': sorted(valid)})
+        assessment: Literal['already_reported', 'uncertain', 'distinct']
     class Decision(StrictModel):
-        matched_post_id: int = Field(json_schema_extra={'enum': permitted})
-        uncertain: bool
-        same_event: bool
+        articles: list[ArticleComparison]
     usage = getattr(wp, 'event_check_usage', None)
     if not isinstance(usage, list):
         usage = wp.event_check_usage = []
@@ -109,16 +110,17 @@ def compare_event_candidates(wp, entry, client, model, candidates):
         'A first confirmed final score and game report is a material development when prior coverage '
         'only previewed that game. Distinguish past scores mentioned in a preview from the result '
         'of the upcoming game. Hold if any existing article or briefing already reports its result. '
-        'Set uncertain=true if the distinction cannot be established. Return matched_post_id '
-        'from the supplied records, or zero when clearly distinct. Never infer missing event details.',
+        'Assess every supplied post ID exactly once. Choose already_reported when that post contains '
+        'the incoming development, distinct when it does not, and uncertain when the distinction '
+        'cannot be established. Compare the opponent, date and result involved. Never infer missing event details.',
         comparison, 1800, usage)
-    if (result.matched_post_id not in permitted or (result.same_event and not result.matched_post_id)
-            or (result.matched_post_id and not (result.same_event or result.uncertain))):
+    received = [item.post_id for item in result.articles]
+    if len(received) != len(valid) or set(received) != valid:
         cache[cache_key] = {'reason': 'Event comparison returned inconsistent evidence; editorial review required',
                             'post_ids': sorted(valid)}
-    elif result.same_event or result.uncertain:
+    elif conflicts := sorted(item.post_id for item in result.articles if item.assessment != 'distinct'):
         cache[cache_key] = {'reason': 'Existing or uncertain event coverage; preserve existing post for editorial review',
-                           'post_ids': [result.matched_post_id] if result.matched_post_id else sorted(valid)}
+                           'post_ids': conflicts}
     else:
         cache[cache_key] = None
     return cache[cache_key]
