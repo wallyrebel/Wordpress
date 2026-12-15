@@ -19,6 +19,13 @@ class NewsImage:
     credit: str
     source_url: str
     width: int = 0
+    height: int = 0
+
+def image_rank(image):
+    """Prefer wide editorial images while retaining a usable original as fallback."""
+    ratio = image.width / image.height if image.height else 0
+    return (image.width >= 1200 and 1.3 <= ratio <= 2.1,
+            image.width >= 1200, image.width)
 
 def extract_image_url(raw):
     return next(iter(image_candidates(raw)), None)
@@ -46,9 +53,9 @@ def get_source_image(raw, policy, image_dir):
         try:
             image = download_candidate(url, policy, image_dir)
             if image:
-                if image.width >= 1200:
+                if image_rank(image)[0]:
                     return image
-                if best is None or image.width > best.width:
+                if best is None or image_rank(image) > image_rank(best):
                     best = image
         except (ValueError, OSError, RequestException):
             continue
@@ -67,8 +74,8 @@ def download_candidate(url, policy, image_dir):
                 return None
             image = image.convert("RGB")
             image.thumbnail((2400, 2400))
-            width = image.width
+            width, height = image.size
             path = Path(image_dir) / (hashlib.sha256(data).hexdigest()[:24] + ".jpg")
             path.parent.mkdir(parents=True, exist_ok=True)
             image.save(path, "JPEG", quality=88, optimize=True)
-    return NewsImage(str(path), policy.image_credit, final, width)
+    return NewsImage(str(path), policy.image_credit, final, width, height)

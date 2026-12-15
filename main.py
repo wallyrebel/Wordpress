@@ -23,6 +23,7 @@ from image_handler import get_source_image, IMAGE_POLICY_VERSION
 from wordpress_api import MediaReviewRequired, WordPressAPI, safe_http_details
 from roundups import rewrite_roundup, candidate_group, MIN_ROUNDUP_SOURCE_WORDS
 from editorial_safety import restricted_source, event_conflict, official_crime_source, crime_note
+from reader_service import source_notice, courtesy_only, reader_link
 
 logger = logging.getLogger(__name__)
 MAX_ITEM_MODEL_ATTEMPTS = 2
@@ -373,6 +374,8 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                     continue
                 # Thin sources must not consume images/model budget and hide better items.
                 stage = "source quality gate"
+                if source_notice(entry.title, entry.content):
+                    raise InsufficientSource("Source is an access notice or empty media placeholder")
                 format = editorial_format(entry.content)
                 if format == "roundup":
                     if word_count(entry.content) >= 35 and policy.auto_publish:
@@ -436,6 +439,10 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                 if policy.category:
                     article = replace(article, category=policy.category)
                 validate_publication_article(article)
+                if source_notice(article.headline, article.body):
+                    raise InsufficientSource("Article describes an access notice")
+                if format == 'brief' and courtesy_only(article.headline, article.body):
+                    raise InsufficientSource("Courtesy item needs additional local reporting")
                 if not image and not article.evidence.get('extraction', {}).get('public_service'):
                     # The site accepts a photo-free post only for a public-service notice.
                     # Hold here instead of letting the server refuse a started write.
@@ -448,6 +455,8 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                 record = {"status": "preview", "source_url": entry.link, "feed_url": entry.feed_url,
                           "content_hash": digest, "feed_hash": original_hash, "source_text": clean_text(entry.content),
                           "article": asdict(article), 'image': asdict(image) if image else None}
+                guide = reader_link(config.wp_url, article.headline, article.body)
+                record["reader_guide"] = guide
                 if wp and image:
                     stage = "read-only featured image reconciliation"
                     try:
@@ -519,7 +528,7 @@ def run_feed_processing(config, dry_run=False, limit=None, client=None, wp=None,
                 if image and not media_id:
                     raise ValueError("Featured image upload failed")
                 publisher = policy.publisher or "original source"
-                source_line = crime_note(article) + '<p class="news-source">Source: <a href="' + html.escape(
+                source_line = crime_note(article) + guide + '<p class="news-source">Source: <a href="' + html.escape(
                     entry.link, quote=True) + '">' + html.escape(publisher) + "</a>.</p>"
                 stage = "WordPress article publication"
                 stats['live_article_write_attempts'] += 1
